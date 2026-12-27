@@ -1,4 +1,4 @@
-// SentinelAI - Step 30: native Edge AI + independent Blynk TLS task.
+// SentinelAI - Step 32: MQTT data age, native ANN latency, memory diagnostics.
 // Copy the actual Template ID (starts with TMPL) from Blynk.Console.
 // Never put a device Auth Token or MQTT password in this file.
 #define BLYNK_TEMPLATE_ID "TMPL6lV2zCSox"
@@ -36,6 +36,17 @@ constexpr uint32_t SAMPLE_MS = 2500, RETRY_MS = 5000;
 // Minimum 3 s between complete cloud updates, without blocking MQTT.
 constexpr uint32_t CLOUD_PERIOD_MS = 15000, CLOUD_MIN_MS = 3000;
 constexpr uint32_t CLOUD_RETRY_MS = 20000, CLOUD_CONNECT_MS = 15000;
+// Step 32: independent V9 cadence; V10 piggybacks on existing cloud updates.
+constexpr uint32_t AGE_REPORT_MS = 5000, MEMORY_REPORT_MS = 10000;
+constexpr float AGE_DISPLAY_MAX_S = 60.0f;
+constexpr uint32_t PERF_BATCH = 100;
+// Float32 numerical payload of the trained 5-32-16-7 ANN + scaler.
+// This is not the complete firmware size or runtime RAM usage.
+constexpr size_t MODEL_PARAMS = 5*32 + 32 + 32*16 + 16 + 16*7 + 7;
+constexpr size_t SCALER_PARAMS = 2*5;
+static_assert(sizeof(float) == 4, "Expected float32 on ESP32");
+constexpr size_t MODEL_NUMERIC_BYTES =
+    (MODEL_PARAMS + SCALER_PARAMS) * sizeof(float);
 
 DHT dht(4, DHT22);
 WiFiClientSecure tls;
@@ -57,6 +68,42 @@ struct Source {
 Source src[2];
 float features[5];
 
+// Step 32: main loop owns these observations. Do not reset on MQTT reconnect;
+// keep elapsed time since the last accepted sample, even during node loss.
+uint32_t lastAcceptedAt[2] = {0, 0};
+bool seenAccepted[2] = {false, false};
+uint32_t perfCount = 0, perfMin = UINT32_MAX, perfMax = 0;
+uint64_t perfSum = 0;
+uint32_t lastMemory = 0;
+
+static void recordInference(uint32_t elapsedUs) {
+  ++perfCount;
+  if (elapsedUs < perfMin) perfMin = elapsedUs;
+  if (elapsedUs > perfMax) perfMax = elapsedUs;
+  perfSum += elapsedUs;
+  if (perfCount % 10 == 0) {
+    double mean = (double)perfSum / perfCount;
+    Serial.printf("[PERF] n=%lu | last=%lu us | min=%lu us | mean=%.2f us | max=%lu us\n",
+        (unsigned long)perfCount, (unsigned long)elapsedUs,
+        (unsigned long)perfMin, mean, (unsigned long)perfMax);
+    if (perfCount == PERF_BATCH) {
+      Serial.printf("[PERF 100] mean=%.2f us | max=%lu us | mean/sample=%.4f%%\n",
+          mean, (unsigned long)perfMax, mean / (SAMPLE_MS * 1000.0) * 100.0);
+      perfCount = 0; perfMin = UINT32_MAX; perfMax = 0; perfSum = 0;
+    }
+  }
+}
+
+static void printMemory(const char* phase) {
+  uint32_t total = ESP.getHeapSize();
+  uint32_t freeNow = ESP.getFreeHeap();
+  uint32_t minFree = ESP.getMinFreeHeap();
+  uint32_t used = total >= freeNow ? total - freeNow : 0;
+  Serial.printf("[MEMORY] %s | heap_total=%lu B | free=%lu B | used_approx=%lu B | min_free=%lu B\n",
+      phase, (unsigned long)total, (unsigned long)freeNow,
+      (unsigned long)used, (unsigned long)minFree);
+}
+
 // BEGIN cloud bridge: only loop() writes this mailbox; only the Blynk
 // task runs the Blynk library. Queue copies the snapshot by value.
 enum class CloudState : uint8_t {
@@ -69,6 +116,9 @@ struct CloudSnapshot {
   int classId;
   uint32_t createdAt;
   uint32_t validForMs;
+  uint32_t rxAt[2];
+  bool rxSeen[2];
+  uint32_t inferenceUs;
 };
 
 QueueHandle_t cloudQueue = nullptr;
@@ -79,6 +129,9 @@ static char blynkToken[80] = "";
 static const char* cloudStateName(CloudState state);
 static CloudState snapshotState(const CloudSnapshot& snap, uint32_t now);
 static void queueInvalid(CloudState state);
+static void copyRxTimes(CloudSnapshot& snap);
+static float ageSeconds(const CloudSnapshot& snap, int i, uint32_t now);
+static void sendAge(const CloudSnapshot& snap);
 static CloudState blockedReason(uint32_t now);
 static void sendCloud(const CloudSnapshot& snap, CloudState state);
 
@@ -102,12 +155,38 @@ static CloudState snapshotState(const CloudSnapshot& snap, uint32_t now) {
   return snap.state;
 }
 
+// Keep both accepted timestamps in the same by-value mailbox as the data.
+static void copyRxTimes(CloudSnapshot& snap) {
+  for (int i=0; i<2; ++i) {
+    snap.rxAt[i] = lastAcceptedAt[i];
+    snap.rxSeen[i] = seenAccepted[i];
+  }
+}
+static float ageSeconds(const CloudSnapshot& snap, int i, uint32_t now) {
+  if (!snap.rxSeen[i]) return -1.0f;
+  return (now - snap.rxAt[i]) / 1000.0f;
+}
+// Called only by Blynk worker, even if inference is blocked.
+// V9 reports elapsed time since the older last accepted MQTT sample.
+// -1 = at least one source never received; 60 = 60 s or more.
+static void sendAge(const CloudSnapshot& snap) {
+  uint32_t now = millis();
+  float a1 = ageSeconds(snap, 0, now);
+  float a2 = ageSeconds(snap, 1, now);
+  float age = (a1 < 0 || a2 < 0) ? -1.0f : (a1 > a2 ? a1 : a2);
+  float shown = age > AGE_DISPLAY_MAX_S ? AGE_DISPLAY_MAX_S : age;
+  Blynk.virtualWrite(V9, shown);
+  Serial.printf("[NETWORK] node1_age=%.2f s | node2_age=%.2f s | max_age=%.2f s | V9=%.2f s\n",
+                a1, a2, age, shown);
+}
+
 static void queueInvalid(CloudState state) {
   if (!cloudQueue) return;
   CloudSnapshot snap{};
   snap.state = state;
   snap.classId = -1;
   snap.createdAt = millis();
+  copyRxTimes(snap);
   xQueueOverwrite(cloudQueue, &snap);
 }
 
@@ -124,12 +203,14 @@ static CloudState blockedReason(uint32_t now) {
 }
 
 // Only called after aggregate() and successful native inference.
-static void queueReady(int classId, uint32_t now) {
+static void queueReady(int classId, uint32_t now, uint32_t inferenceUs) {
   if (!cloudQueue) return;
   CloudSnapshot snap{};
   snap.state = CloudState::READY;
   snap.classId = classId;
   snap.createdAt = now;
+  snap.inferenceUs = inferenceUs;
+  copyRxTimes(snap);
   // Snapshot expires as soon as ANY of its five features expires.
   // aggregate(now) already checked these ages, so no unsigned underflow.
   snap.validForMs = LOCAL_AGE - (now - localAt);
@@ -141,7 +222,7 @@ static void queueReady(int classId, uint32_t now) {
   xQueueOverwrite(cloudQueue, &snap);
 }
 
-// The Blynk task alone calls this. The eight writes are sequential,
+// The Blynk task alone calls this. The writes are sequential,
 // not an atomic cloud transaction. V7 communicates validity.
 static void sendCloud(const CloudSnapshot& snap, CloudState state) {
   if (state == CloudState::READY) {
@@ -153,6 +234,7 @@ static void sendCloud(const CloudSnapshot& snap, CloudState state) {
     Blynk.virtualWrite(V5, sentinel_ai::CLASS_NAMES[snap.classId]);
     Blynk.virtualWrite(V6, snap.classId);
     Blynk.virtualWrite(V7, cloudStateName(state));
+    Blynk.virtualWrite(V10, snap.inferenceUs);
     Serial.printf("[BLYNK] UPDATE SENT: %.2f,%.2f,%.2f,%.2f,%.2f | %s | class=%d | %s\n",
         snap.x[0], snap.x[1], snap.x[2], snap.x[3], snap.x[4],
         sentinel_ai::CLASS_NAMES[snap.classId], snap.classId, cloudStateName(state));
@@ -161,6 +243,7 @@ static void sendCloud(const CloudSnapshot& snap, CloudState state) {
     Blynk.virtualWrite(V7, cloudStateName(state));
     Blynk.virtualWrite(V5, "NO_VALID_DATA");
     Blynk.virtualWrite(V6, -1);
+    Blynk.virtualWrite(V10, -1);
     Serial.printf("[BLYNK] UPDATE SENT: NO_VALID_DATA | class=-1 | %s\n",
                   cloudStateName(state));
   }
@@ -170,6 +253,8 @@ static void blynkWorker(void* parameter) {
   (void)parameter;
   Blynk.config(blynkToken);  // Separate TLS client; reuse existing Wi-Fi.
   bool sent = false, wasOnline = false, tried = false;
+  bool ageSent = false;
+  uint32_t lastAgeSend = 0;
   CloudState lastState = CloudState::MQTT_OFFLINE;
   int lastClass = -1;
   uint32_t lastSend = 0, lastTryCloud = 0, lastLog = 0;
@@ -180,6 +265,7 @@ static void blynkWorker(void* parameter) {
       if (wasOnline) Serial.println("[BLYNK] STATUS: OFFLINE");
       wasOnline = false;
       sent = false;
+      ageSent = false;
       tried = false;
       vTaskDelay(pdMS_TO_TICKS(250));
       continue;
@@ -189,6 +275,7 @@ static void blynkWorker(void* parameter) {
       if (wasOnline) Serial.println("[BLYNK] STATUS: OFFLINE");
       wasOnline = false;
       sent = false;
+      ageSent = false;
 
       if (tried && millis() - lastTryCloud < CLOUD_RETRY_MS) {
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -231,6 +318,17 @@ static void blynkWorker(void* parameter) {
         lastState = state;
         lastClass = classId;
         sent = Blynk.connected();
+        if (sent && state == CloudState::READY) {
+          Serial.printf("[PERF CLOUD] V10=%lu us\n", (unsigned long)snap.inferenceUs);
+        }
+      }
+      // Independent heartbeat so V9 rises during data loss, even when
+      // there are no new valid measurements. At most one extra pin write.
+      if (Blynk.connected() &&
+          (!ageSent || millis() - lastAgeSend >= AGE_REPORT_MS)) {
+        sendAge(snap);
+        lastAgeSend = millis();
+        ageSent = Blynk.connected();
       }
     }
 
@@ -391,6 +489,8 @@ void onMessage(char* topic, byte* payload, unsigned int length) {
     return;
   }
   s.a = a; s.b = b; s.seq = seq; s.at = millis(); s.valid = true;
+  lastAcceptedAt[i] = s.at;
+  seenAccepted[i] = true;
   Serial.printf("[RX] %s seq=%lu %s=%.2f %s=%.2f\n",
     NAME[i], (unsigned long)seq, FIRST[i], a, SECOND[i], b);
 }
@@ -474,7 +574,11 @@ void serviceNetwork() {
 void setup() {
   Serial.begin(115200);
   Serial.setTimeout(1000);
-  Serial.println("\nSentinel AI - Node 3 - Native Edge AI + Blynk");
+  Serial.println("\nSentinelAI - Step 32 - Edge AI Performance");
+  Serial.printf("[MODEL] ANN=%u parameters | scaler=%u | float32_payload=%u B (%.3f KiB)\n",
+      (unsigned)MODEL_PARAMS, (unsigned)SCALER_PARAMS,
+      (unsigned)MODEL_NUMERIC_BYTES, MODEL_NUMERIC_BYTES / 1024.0);
+  printMemory("BOOT");
   cloudQueue = xQueueCreate(1, sizeof(CloudSnapshot));
   if (cloudQueue) queueInvalid(CloudState::MQTT_OFFLINE);
   else Serial.println("[BLYNK] Queue creation FAILED; MQTT remains active");
@@ -510,14 +614,19 @@ void loop() {
     if (ready) {
       Serial.printf("[READY 5/5] X=[%.2f, %.2f, %.2f, %.2f, %.2f]\n",
         features[0],features[1],features[2],features[3],features[4]);
+      // Measure only native prediction (including its preprocessing).
+      // No Serial, MQTT or Blynk operations inside the timed interval.
+      uint32_t t0 = micros();
       int classId = sentinel_ai::predict(features);
+      uint32_t elapsedUs = micros() - t0;
       if (classId >= 0 && classId < sentinel_ai::OUTPUT_SIZE) {
         Serial.printf("[AI] Class ID: %d | Prediction: %s\n",
                       classId, sentinel_ai::CLASS_NAMES[classId]);
         Serial.printf("[COMPARE] %.9g,%.9g,%.9g,%.9g,%.9g,%d\n",
                       features[0], features[1], features[2], features[3],
                       features[4], classId);
-        queueReady(classId, now);
+        queueReady(classId, now, elapsedUs);
+        recordInference(elapsedUs);
       } else {
         queueInvalid(CloudState::INFERENCE_ERROR);
         Serial.println("[AI] INFERENCE ERROR");
@@ -526,6 +635,10 @@ void loop() {
       queueInvalid(blockedReason(now));
       Serial.println("[BLOCKED] Waiting for fresh valid data");
     }
+  }
+  if (millis() - lastMemory >= MEMORY_REPORT_MS) {
+    lastMemory = millis();
+    printMemory(session ? "MQTT_ACTIVE" : "MQTT_NOT_CONNECTED");
   }
   delay(10);
 }
