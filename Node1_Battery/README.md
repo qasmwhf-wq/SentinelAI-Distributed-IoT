@@ -1,68 +1,44 @@
-\# Sentinel AI – Node 1: Battery Monitoring
+# Sentinel AI – Node 1: Battery Monitoring
 
-
-
-\## Overview
-
-
+## Overview
 
 ESP32-based battery monitoring node developed using Wokwi simulation.
 
+## Features
 
+- DS18B20 battery temperature monitoring.
 
-\## Features
+- 12-bit ADC and simulated battery voltage measurement.
 
+- Secure MQTT communication using TLS.
 
+- MQTT authentication and JSON telemetry.
 
-\- DS18B20 battery temperature monitoring.
+- Last Will and Testament (LWT).
 
-\- 12-bit ADC and simulated battery voltage measurement.
+- Automatic Wi-Fi and MQTT reconnection.
 
-\- Secure MQTT communication using TLS.
+- Sensor fault detection and invalid data filtering.
 
-\- MQTT authentication and JSON telemetry.
+- Connection and publishing performance measurements.
 
-\- Last Will and Testament (LWT).
+## Libraries
 
-\- Automatic Wi-Fi and MQTT reconnection.
+- OneWire
 
-\- Sensor fault detection and invalid data filtering.
+- DallasTemperature
 
-\- Connection and publishing performance measurements.
+- PubSubClient
 
+## Wokwi Project
 
+https://wokwi.com/projects/484357041047025665
 
-\## Libraries
-
-
-
-\- OneWire
-
-\- DallasTemperature
-
-\- PubSubClient
-
-
-
-\## Wokwi Project
-
-
-
-https://wokwi.com/projects/484304422014344193
-
-
-
-\## Security
-
-
+## Security
 
 The MQTT password is entered at runtime and temporarily stored in RAM. No password is embedded in the source code.
 
-
-
-\## Validation
-
-
+## Validation
 
 Functional tests and recovery evidence are available in `Testing/Node1`.
 
