@@ -66,5 +66,3 @@ The MQTT password is entered at runtime and temporarily stored in RAM. No passwo
 
 Functional tests and recovery evidence are available in `Testing/Node1`.
 
-
-
